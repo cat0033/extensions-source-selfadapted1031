@@ -31,6 +31,9 @@ import javax.crypto.spec.SecretKeySpec
 abstract class Bakamh : Madara() {
     override val chapterDateFormat = DateTimeFormatter.ofPattern("yyyy 年 M 月 d 日", Locale.CHINESE)
 
+    override val supportsFilterFetching get() = false
+    override val supportsRelatedMangas get() = false
+
     override fun OkHttpClient.Builder.configureClient() = apply {
         addInterceptor(UserAgentClientHintsInterceptor())
         addInterceptor(BtWafInterceptor())
@@ -41,10 +44,8 @@ abstract class Bakamh : Madara() {
         add("Accept-Language", "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7")
     }
 
-    // 修正 WebView 打开的首页地址，不再跳转到已废弃的 /manga/ 目录
     override fun getHomeUrl() = "$baseUrl/"
 
-    // 绕过新站已关闭的 madara_load_more (HTTP 400)，改用新站原生的搜索与排序列表页
     override suspend fun getPopularManga(page: Int) = fetchMangaListPage(page, "", "views")
 
     override suspend fun getLatestUpdates(page: Int) = fetchMangaListPage(page, "", "latest")
@@ -69,12 +70,12 @@ abstract class Bakamh : Madara() {
         val rawDoc = client.get(url, headers).asJsoup()
         val doc = ensureDecrypted(rawDoc)
 
-        // 兼容新站自定义的 article.mkjp-sr__item 以及传统 Madara 列表选择器
         val items = doc.select("article.mkjp-sr__item, article.mkjp-ml__item, div.page-item-detail, div.c-tabs-item__content")
         val mangas = items.mapNotNull { element ->
             val titleLink = element.selectFirst("h3.mkjp-sr__title a, h3.mkjp-ml__title a, div.post-title a, h3 a, h5 a")
                 ?: return@mapNotNull null
             val href = titleLink.absUrl("href").takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+            val mangaPath = href.toHttpUrl().encodedPath
             val img = element.selectFirst("a.mkjp-sr__cover img, a.mkjp-ml__cover img, div.item-thumb img, div.c-image-hover img, img")
             val thumbUrl = img?.let {
                 it.attr("abs:data-src").ifEmpty {
@@ -86,9 +87,10 @@ abstract class Bakamh : Madara() {
                 }.trim()
             }
             SManga.create().apply {
-                setUrlWithoutDomain(href)
+                this.url = mangaPath
                 title = titleLink.text().trim()
                 thumbnail_url = thumbUrl
+                memo = mangaMemo(mangaPath, emptyList())
             }
         }
 
@@ -97,11 +99,42 @@ abstract class Bakamh : Madara() {
         return MangasPage(mangas, hasNextPage)
     }
 
-    override val mangaDetailsSelectorStatus = ".post-content_item:contains(状态) .summary-content"
+    // 适配新站 miwumh.com 的漫画详情页选择器
+    override val mangaDetailsSelectorTitle = "h1.mkjp-mh__title, div.post-title h3, div.post-title h1, #manga-title > h1"
+    override val mangaDetailsSelectorAuthor = "p.mkjp-mh__by a, div.author-content > a, div.manga-authors > a"
+    override val mangaDetailsSelectorDescription = "div.mkjp-summary__text, div.description-summary div.summary__content, div.summary_content div.post-content_item > h5 + div, div.summary_content div.manga-excerpt"
+    override val mangaDetailsSelectorThumbnail = "div.mkjp-mh__cover img, div.summary_image img"
+    override val mangaDetailsSelectorGenre = "span.mkjp-mh__genres a, div.genres-content a"
+    override val mangaDetailsSelectorStatus = "span.mkjp-mh__badge, .post-content_item:contains(状态) .summary-content"
 
-    override fun chapterListSelector() = "ul.version-chap > li"
+    override val completedStatus = arrayOf("completed", "已完结", "完结")
+    override val hiatusStatus = arrayOf("on hold", "hiatus", "休刊")
+    override val cancelledStatus = arrayOf("canceled", "cancelled", "停刊")
 
+    // 适配新站带缩略图的章节列表结构，排除书签占位项与无文字的缩略图 a 标签
+    override fun chapterListSelector() = "ul.version-chap > li:not(.chapter-bookmark)"
+    override val chapterUrlSelector = "span.mkjp-chapter__text a, a:not(.mkjp-chapter__thumb)"
     override val chapterDateSelector = "span.chapter-release-date i"
+
+    override fun parseChapterDate(date: String?): Long {
+        if (date == null) return 0L
+        if (date.contains("刚刚")) return System.currentTimeMillis()
+        val normalized = if (date.contains("前")) {
+            date.replace("个月", " month ")
+                .replace("年", " year ")
+                .replace("月", " month ")
+                .replace("周", " week ")
+                .replace("星期", " week ")
+                .replace("天", " day ")
+                .replace("小时", " hour ")
+                .replace("分钟", " minute ")
+                .replace("分", " minute ")
+                .replace("秒", " second ")
+        } else {
+            date
+        }
+        return super.parseChapterDate(normalized)
+    }
 
     override suspend fun fetchMangaUpdate(
         manga: SManga,
