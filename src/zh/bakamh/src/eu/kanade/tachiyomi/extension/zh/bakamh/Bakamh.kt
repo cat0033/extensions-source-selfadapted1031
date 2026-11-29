@@ -1,6 +1,8 @@
 package eu.kanade.tachiyomi.extension.zh.bakamh
 
 import eu.kanade.tachiyomi.multisrc.madara.Madara
+import eu.kanade.tachiyomi.source.model.FilterList
+import eu.kanade.tachiyomi.source.model.MangasPage
 import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.model.SManga
@@ -8,8 +10,10 @@ import keiyoushi.annotation.Source
 import keiyoushi.network.get
 import keiyoushi.network.post
 import keiyoushi.network.rateLimit
+import keiyoushi.utils.asJsoup
 import okhttp3.FormBody
 import okhttp3.Headers
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Response
@@ -35,6 +39,62 @@ abstract class Bakamh : Madara() {
 
     override fun Headers.Builder.configureHeaders() = apply {
         add("Accept-Language", "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7")
+    }
+
+    // 修正 WebView 打开的首页地址，不再跳转到已废弃的 /manga/ 目录
+    override fun getHomeUrl() = "$baseUrl/"
+
+    // 绕过新站已关闭的 madara_load_more (HTTP 400)，改用新站原生的搜索与排序列表页
+    override suspend fun getPopularManga(page: Int) = fetchMangaListPage(page, "", "views")
+
+    override suspend fun getLatestUpdates(page: Int) = fetchMangaListPage(page, "", "latest")
+
+    override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList) =
+        fetchMangaListPage(page, query, "")
+
+    private suspend fun fetchMangaListPage(page: Int, query: String, orderBy: String): MangasPage {
+        val url = "$baseUrl/".toHttpUrl().newBuilder().apply {
+            if (page > 1) {
+                addPathSegment("page")
+                addPathSegment(page.toString())
+                addPathSegment("")
+            }
+            addQueryParameter("s", query)
+            addQueryParameter("post_type", "wp-manga")
+            if (orderBy.isNotEmpty()) {
+                addQueryParameter("m_orderby", orderBy)
+            }
+        }.build()
+
+        val rawDoc = client.get(url, headers).asJsoup()
+        val doc = ensureDecrypted(rawDoc)
+
+        // 兼容新站自定义的 article.mkjp-sr__item 以及传统 Madara 列表选择器
+        val items = doc.select("article.mkjp-sr__item, article.mkjp-ml__item, div.page-item-detail, div.c-tabs-item__content")
+        val mangas = items.mapNotNull { element ->
+            val titleLink = element.selectFirst("h3.mkjp-sr__title a, h3.mkjp-ml__title a, div.post-title a, h3 a, h5 a")
+                ?: return@mapNotNull null
+            val href = titleLink.absUrl("href").takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+            val img = element.selectFirst("a.mkjp-sr__cover img, a.mkjp-ml__cover img, div.item-thumb img, div.c-image-hover img, img")
+            val thumbUrl = img?.let {
+                it.attr("abs:data-src").ifEmpty {
+                    it.attr("abs:data-lazy-src").ifEmpty {
+                        it.attr("abs:data-original").ifEmpty {
+                            it.attr("abs:src")
+                        }
+                    }
+                }.trim()
+            }
+            SManga.create().apply {
+                setUrlWithoutDomain(href)
+                title = titleLink.text().trim()
+                thumbnail_url = thumbUrl
+            }
+        }
+
+        val hasNextPage = doc.selectFirst("a.next, a.nextpostslink, div.nav-previous a, a[rel=next]") != null ||
+            mangas.size >= 12
+        return MangasPage(mangas, hasNextPage)
     }
 
     override val mangaDetailsSelectorStatus = ".post-content_item:contains(状态) .summary-content"
