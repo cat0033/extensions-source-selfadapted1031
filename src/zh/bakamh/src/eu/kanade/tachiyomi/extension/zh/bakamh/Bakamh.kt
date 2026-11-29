@@ -27,9 +27,6 @@ import javax.crypto.spec.SecretKeySpec
 abstract class Bakamh : Madara() {
     override val chapterDateFormat = DateTimeFormatter.ofPattern("yyyy 年 M 月 d 日", Locale.CHINESE)
 
-    // 新站 miwumh.com 的漫画目录路径由 /manga/ 改为了 /manhwa/
-    override val mangaSubString = "manhwa"
-
     override fun OkHttpClient.Builder.configureClient() = apply {
         addInterceptor(UserAgentClientHintsInterceptor())
         addInterceptor(BtWafInterceptor())
@@ -98,7 +95,6 @@ abstract class Bakamh : Madara() {
         }
         doc.selectFirst(".mkjp-tool-warning")?.let { error(it.text()) }
 
-        // 1. 优先直读 HTML 中的漫画图片（新站当前状态直接走这里）
         val pages = doc.select("div.reading-content img, div.page-break img, img.wp-manga-chapter-img").mapNotNull { img ->
             val url = img.attr("abs:data-src").ifEmpty {
                 img.attr("abs:data-manga-src").ifEmpty {
@@ -116,7 +112,6 @@ abstract class Bakamh : Madara() {
             return pages.mapIndexed { index, url -> Page(index, doc.location(), url) }
         }
 
-        // 2. 备用通道：如果未来网站重新开启 JS 脚本加密，自动走 QuickJS 解密
         val config = doc.selectFirst(READER_CONFIG_SELECTOR)?.data()
         val slots = doc.select(READER_SLOT_SELECTOR).size
         if (!config.isNullOrEmpty() && slots > 0 && readerScript != null) {
@@ -173,9 +168,6 @@ abstract class Bakamh : Madara() {
         @Volatile
         var lastDecryptError: String? = null
 
-        /**
-         * 备用宝塔 WAF 多模式自适应解密（一旦未来站长重新开启宝塔加密，自动接管）
-         */
         fun decryptBtWaf(html: String): String? {
             return try {
                 val rawKey = extractRawKey(html) ?: error("raw_key not found")
