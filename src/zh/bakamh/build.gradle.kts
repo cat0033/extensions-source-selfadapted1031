@@ -1,12 +1,12 @@
-import io.github.keiyoushi.gradle.api.ContentWarning
+import keiyoushi.gradle.ContentWarning
 
 plugins {
-    alias(kei.plugins.extension)
+    id("keiyoushi")
 }
 
 keiyoushi {
     name = "Baka Manhua"
-    versionCode = 12
+    versionCode = 21
     contentWarning = ContentWarning.NSFW
     libVersion = "1.6"
     theme = "madara"
@@ -15,7 +15,11 @@ keiyoushi {
         name = "巴卡漫画"
         lang = "zh"
         baseUrl {
-            custom("https://bakamh.com")
+            custom("https://miwumh.com")
         }
     }
+}
+
+dependencies {
+    implementation(project(":lib:QuickJS"))
 }
