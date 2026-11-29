@@ -27,6 +27,9 @@ import javax.crypto.spec.SecretKeySpec
 abstract class Bakamh : Madara() {
     override val chapterDateFormat = DateTimeFormatter.ofPattern("yyyy 年 M 月 d 日", Locale.CHINESE)
 
+    // 新站 miwumh.com 的漫画目录路径由 /manga/ 改为了 /manhwa/
+    override val mangaSubString = "manhwa"
+
     override fun OkHttpClient.Builder.configureClient() = apply {
         addInterceptor(UserAgentClientHintsInterceptor())
         addInterceptor(BtWafInterceptor())
@@ -95,6 +98,7 @@ abstract class Bakamh : Madara() {
         }
         doc.selectFirst(".mkjp-tool-warning")?.let { error(it.text()) }
 
+        // 1. 优先直读 HTML 中的漫画图片（新站当前状态直接走这里）
         val pages = doc.select("div.reading-content img, div.page-break img, img.wp-manga-chapter-img").mapNotNull { img ->
             val url = img.attr("abs:data-src").ifEmpty {
                 img.attr("abs:data-manga-src").ifEmpty {
@@ -112,6 +116,7 @@ abstract class Bakamh : Madara() {
             return pages.mapIndexed { index, url -> Page(index, doc.location(), url) }
         }
 
+        // 2. 备用通道：如果未来网站重新开启 JS 脚本加密，自动走 QuickJS 解密
         val config = doc.selectFirst(READER_CONFIG_SELECTOR)?.data()
         val slots = doc.select(READER_SLOT_SELECTOR).size
         if (!config.isNullOrEmpty() && slots > 0 && readerScript != null) {
@@ -169,7 +174,7 @@ abstract class Bakamh : Madara() {
         var lastDecryptError: String? = null
 
         /**
-         * 全能多模式自适应解密：自动探测 GCM / CTR / CBC / CFB 算法并消除填充块限制
+         * 备用宝塔 WAF 多模式自适应解密（一旦未来站长重新开启宝塔加密，自动接管）
          */
         fun decryptBtWaf(html: String): String? {
             return try {
@@ -181,7 +186,6 @@ abstract class Bakamh : Madara() {
                 val keySpec = SecretKeySpec(rawKey, "AES")
                 var decryptedBytes: ByteArray? = null
 
-                // 1. 如果带有 16 字节 Tag 且 IV 为 12 字节，优先走 GCM
                 if (tag != null && iv.size == 12) {
                     runCatching {
                         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
@@ -190,7 +194,6 @@ abstract class Bakamh : Madara() {
                     }
                 }
 
-                // 2. 尝试流密码模式 CTR（无块大小对齐限制，可解密任意长度密文）
                 if (decryptedBytes == null && iv.size == 16) {
                     runCatching {
                         val cipher = Cipher.getInstance("AES/CTR/NoPadding")
@@ -200,7 +203,6 @@ abstract class Bakamh : Madara() {
                     }
                 }
 
-                // 3. 尝试 CBC 模式（自动对齐 16 字节块长度）
                 if (decryptedBytes == null && iv.size == 16) {
                     runCatching {
                         val alignedCiphertext = if (ciphertext.size % 16 != 0) {
@@ -216,7 +218,6 @@ abstract class Bakamh : Madara() {
                     }
                 }
 
-                // 4. 尝试 CFB 模式
                 if (decryptedBytes == null && iv.size == 16) {
                     runCatching {
                         val cipher = Cipher.getInstance("AES/CFB/NoPadding")
@@ -289,7 +290,6 @@ abstract class Bakamh : Madara() {
             val q1 = html.indexOf('"', idx).takeIf { it != -1 } ?: html.indexOf('\'', idx).takeIf { it != -1 } ?: return null
             val quoteChar = html[q1]
             val q2 = html.indexOf(quoteChar, q1 + 1).takeIf { it != -1 } ?: return null
-            // 清理一切空白字符与回车，防止字符错位
             val hex = html.substring(q1 + 1, q2).filter { !it.isWhitespace() }
             if (hex.length < 32) return null
             val validLen = if (hex.length % 2 != 0) hex.length - 1 else hex.length
