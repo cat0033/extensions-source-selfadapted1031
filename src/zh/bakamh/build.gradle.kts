@@ -1,7 +1,7 @@
-import keiyoushi.gradle.ContentWarning
+import io.github.keiyoushi.gradle.api.ContentWarning
 
 plugins {
-    id("keiyoushi")
+    alias(kei.plugins.extension)
 }
 
 keiyoushi {
@@ -18,8 +18,4 @@ keiyoushi {
             custom("https://miwumh.com")
         }
     }
-}
-
-dependencies {
-    implementation(project(":lib:QuickJS"))
 }
