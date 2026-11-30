@@ -1,5 +1,12 @@
 package eu.kanade.tachiyomi.extension.zh.bakamh
 
+import android.annotation.SuppressLint
+import android.app.Application
+import android.os.Handler
+import android.os.Looper
+import android.webkit.CookieManager
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import eu.kanade.tachiyomi.multisrc.madara.Madara
 import eu.kanade.tachiyomi.source.model.FilterList
 import eu.kanade.tachiyomi.source.model.MangasPage
@@ -16,13 +23,19 @@ import okhttp3.FormBody
 import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Interceptor
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Request
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
+import org.json.JSONTokener
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.IvParameterSpec
@@ -32,13 +45,13 @@ import javax.crypto.spec.SecretKeySpec
 abstract class Bakamh : Madara() {
     override val chapterDateFormat = DateTimeFormatter.ofPattern("yyyy 年 M 月 d 日", Locale.CHINESE)
 
-    // 禁用会导致跳转到 /?p=11623 (404页面未找到) 的 PostId 模式
     override val supportsPostId get() = false
     override val supportsFilterFetching get() = false
     override val supportsRelatedMangas get() = false
 
     override fun OkHttpClient.Builder.configureClient() = apply {
-        // 移除 UserAgentClientHintsInterceptor，防止伪造的 Sec-CH-UA 导致 WebView 过了 Cloudflare 后 Cookie 依然失效
+        // 挂载静默 WebView 穿透拦截器与宝塔 WAF 解密拦截器
+        addInterceptor(WebViewFallbackInterceptor())
         addInterceptor(BtWafInterceptor())
         rateLimit(2)
     }
@@ -49,7 +62,6 @@ abstract class Bakamh : Madara() {
 
     override fun getHomeUrl() = "$baseUrl/rankings/"
 
-    // 热门使用不跳盾的“排行页” (/rankings/)，最新使用“新作页” (/new-manhwa/)
     override suspend fun getPopularManga(page: Int) = fetchDirectoryPage(page, "rankings")
 
     override suspend fun getLatestUpdates(page: Int) = fetchDirectoryPage(page, "new-manhwa")
@@ -86,7 +98,6 @@ abstract class Bakamh : Madara() {
     }
 
     private fun parseMangaListDocument(doc: Document): MangasPage {
-        // 同时兼容排行页 (mkjp-rk__card)、搜索页 (mkjp-sr__item)、新作/分类列表页 (mkjp-ml__item / page-item-detail)
         val items = doc.select(
             "div.mkjp-rk__panel article.mkjp-rk__card, " +
                 "article.mkjp-sr__item, " +
@@ -135,8 +146,11 @@ abstract class Bakamh : Madara() {
         return MangasPage(mangas, hasNextPage)
     }
 
-    // 统一将纯数字 ID 或旧版 /manga/ 路径修正为新站合法的 /manhwa/ 路径
     private fun resolveMangaPath(manga: SManga): String {
+        val id = mangaId(manga)
+        if (!id.isNullOrEmpty() && id.all(Char::isDigit)) {
+            return "/manhwa/$id/"
+        }
         val raw = memoPath(manga)?.takeIf { it.isNotBlank() } ?: manga.url
         return when {
             raw.all(Char::isDigit) && raw.isNotEmpty() -> "/manhwa/$raw/"
@@ -149,7 +163,6 @@ abstract class Bakamh : Madara() {
 
     override fun getMangaUrl(manga: SManga): String = "$baseUrl${resolveMangaPath(manga)}"
 
-    // 直接请求真实的 /manhwa/xxxx/ 详情页，杜绝父类跳往 /?p=xxxx 导致 404
     override suspend fun fetchMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
@@ -160,11 +173,11 @@ abstract class Bakamh : Madara() {
         val url = "$baseUrl$mangaPath"
         val rawDoc = client.get(url, headers).asJsoup()
         val document = ensureDecrypted(rawDoc)
-        val resolvedId = mangaPath.trim('/').substringAfterLast('/')
+        val resolvedId = document.mangaId() ?: mangaPath.trim('/').substringAfterLast('/')
 
         val updatedManga = parseDetails(document, resolvedId, mangaPath).apply {
             this.url = mangaPath
-            this.memo = mangaMemo(mangaPath, emptyList())
+            this.memo = mangaMemo(mangaPath, emptyList(), resolvedId)
         }
         val updatedChapters = if (fetchChapters) {
             parseChapterList(document, mangaPath)
@@ -174,7 +187,6 @@ abstract class Bakamh : Madara() {
         return SMangaUpdate(updatedManga, updatedChapters)
     }
 
-    // 适配新站 miwumh.com 的漫画详情页选择器
     override val mangaDetailsSelectorTitle = "h1.mkjp-mh__title, div.post-title h3, div.post-title h1, #manga-title > h1"
     override val mangaDetailsSelectorAuthor = "p.mkjp-mh__by a, div.author-content > a, div.manga-authors > a"
     override val mangaDetailsSelectorDescription = "div.mkjp-summary__text, div.description-summary div.summary__content, div.summary_content div.post-content_item > h5 + div, div.summary_content div.manga-excerpt"
@@ -292,12 +304,142 @@ abstract class Bakamh : Madara() {
         return document
     }
 
+    /**
+     * 静默 WebView 穿透拦截器：
+     * 当 OkHttp 因 TLS 指纹被 Cloudflare 拦截 (403/503) 时，自动调用系统原生 WebView 内核拉取 HTML
+     */
+    private class WebViewFallbackInterceptor : Interceptor {
+        override fun intercept(chain: Interceptor.Chain): Response {
+            val originalRequest = chain.request()
+
+            // 自动同步系统 WebView CookieManager 中的登录态与 cf_clearance
+            val cookie = runCatching {
+                CookieManager.getInstance().getCookie(originalRequest.url.toString())
+            }.getOrNull()
+
+            val request = if (!cookie.isNullOrEmpty()) {
+                originalRequest.newBuilder().header("Cookie", cookie).build()
+            } else {
+                originalRequest
+            }
+
+            val response = chain.proceed(request)
+
+            // 仅当 GET 请求遇到 Cloudflare 403 / 503 拦截时，启动后台静默 WebView 穿透
+            if (request.method == "GET" && (response.code == 403 || response.code == 503)) {
+                val urlString = request.url.toString()
+                if (!urlString.endsWith(".webp") && !urlString.endsWith(".jpg") && !urlString.endsWith(".png")) {
+                    val html = fetchHtmlViaWebView(request)
+                    if (!html.isNullOrEmpty()) {
+                        response.close()
+                        return Response.Builder()
+                            .request(request)
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(200)
+                            .message("OK")
+                            .body(html.toResponseBody("text/html; charset=utf-8".toMediaType()))
+                            .build()
+                    }
+                }
+            }
+
+            return response
+        }
+
+        @SuppressLint("SetJavaScriptEnabled")
+        private fun fetchHtmlViaWebView(request: Request): String? {
+            if (Looper.myLooper() == Looper.getMainLooper()) return null
+            val app = runCatching {
+                Class.forName("android.app.ActivityThread")
+                    .getMethod("currentApplication")
+                    .invoke(null) as? Application
+            }.getOrNull() ?: return null
+
+            val latch = CountDownLatch(1)
+            val mainHandler = Handler(Looper.getMainLooper())
+            var resultHtml: String? = null
+            val startTime = System.currentTimeMillis()
+
+            mainHandler.post {
+                val webView = runCatching { WebView(app) }.getOrNull()
+                if (webView == null) {
+                    latch.countDown()
+                    return@post
+                }
+
+                webView.settings.apply {
+                    javaScriptEnabled = true
+                    domStorageEnabled = true
+                    blockNetworkImage = true // 不加载图片，仅极速拉取网页 HTML
+                    request.header("User-Agent")?.let { userAgentString = it }
+                }
+
+                fun cleanup() {
+                    runCatching {
+                        webView.stopLoading()
+                        webView.destroy()
+                    }
+                }
+
+                val checkRunnable = object : Runnable {
+                    override fun run() {
+                        if (latch.count == 0L) return
+                        webView.evaluateJavascript(
+                            "(function() { return document.documentElement ? document.documentElement.outerHTML : ''; })();",
+                        ) { rawJson ->
+                            if (latch.count == 0L) return@evaluateJavascript
+                            val html = runCatching {
+                                if (rawJson.isNullOrEmpty() || rawJson == "null") {
+                                    null
+                                } else {
+                                    JSONTokener(rawJson).nextValue() as? String
+                                }
+                            }.getOrNull()
+
+                            // 检测到真实网站特征或宝塔加密壳时，立即完成提取
+                            val isRealPage = !html.isNullOrEmpty() && (
+                                html.contains("site-header") ||
+                                    html.contains("reading-content") ||
+                                    html.contains("mkjp-rk") ||
+                                    html.contains("mkjp-sr") ||
+                                    html.contains("mkjp-mh") ||
+                                    html.contains("raw_key")
+                                )
+
+                            if (isRealPage) {
+                                resultHtml = html
+                                latch.countDown()
+                                cleanup()
+                            } else if (System.currentTimeMillis() - startTime < 14_000L) {
+                                mainHandler.postDelayed(this, 350L)
+                            } else {
+                                latch.countDown()
+                                cleanup()
+                            }
+                        }
+                    }
+                }
+
+                webView.webViewClient = object : WebViewClient() {
+                    override fun onPageFinished(view: WebView?, url: String?) {
+                        mainHandler.post(checkRunnable)
+                    }
+                }
+
+                webView.loadUrl(request.url.toString())
+                mainHandler.postDelayed(checkRunnable, 400L)
+            }
+
+            runCatching { latch.await(15, TimeUnit.SECONDS) }
+            return resultHtml
+        }
+    }
+
     private class BtWafInterceptor : Interceptor {
         override fun intercept(chain: Interceptor.Chain): Response {
             val request = chain.request()
             val response = chain.proceed(request)
 
-            // 仅处理 200 OK 的响应，绝不触碰 403/503 的 Cloudflare 验证响应
             if (response.code != 200) {
                 return response
             }
