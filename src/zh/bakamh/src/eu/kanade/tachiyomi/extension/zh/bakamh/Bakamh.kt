@@ -15,6 +15,8 @@ import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.model.SManga
 import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
+import keiyoushi.lib.cronet.cronet
+import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.network.post
 import keiyoushi.network.rateLimit
@@ -32,6 +34,7 @@ import okhttp3.ResponseBody.Companion.toResponseBody
 import org.json.JSONTokener
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
+import java.io.IOException
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
@@ -48,9 +51,12 @@ abstract class Bakamh : Madara() {
     override val supportsPostId get() = false
     override val supportsFilterFetching get() = false
     override val supportsRelatedMangas get() = false
+    override val imageFetch get() = Fetch.IMAGE
 
     override fun OkHttpClient.Builder.configureClient() = apply {
-        // 挂载静默 WebView 穿透拦截器与宝塔 WAF 解密拦截器
+        // 1. 启用仓库内置的 Cronet 引擎，使网络层具备与 Chrome / WebView 完全一致的 TLS 与 HTTP/2 指纹
+        cronet()
+        // 2. 挂载静默 WebView 兜底穿透与宝塔 WAF 解密拦截器
         addInterceptor(WebViewFallbackInterceptor())
         addInterceptor(BtWafInterceptor())
         rateLimit(2)
@@ -80,7 +86,8 @@ abstract class Bakamh : Madara() {
             addQueryParameter("post_type", "wp-manga")
         }.build()
 
-        val rawDoc = client.get(url, headers).asJsoup()
+        // 传入 Fetch.DOCUMENT，触发 KeiSource 自动清理 GET 请求上的 Origin 头并附加完整的浏览器导航头
+        val rawDoc = client.get(url, Fetch.DOCUMENT).asJsoup()
         return parseMangaListDocument(ensureDecrypted(rawDoc))
     }
 
@@ -93,7 +100,7 @@ abstract class Bakamh : Madara() {
             }
         }.build()
 
-        val rawDoc = client.get(url, headers).asJsoup()
+        val rawDoc = client.get(url, Fetch.DOCUMENT).asJsoup()
         return parseMangaListDocument(ensureDecrypted(rawDoc))
     }
 
@@ -171,7 +178,7 @@ abstract class Bakamh : Madara() {
     ): SMangaUpdate {
         val mangaPath = resolveMangaPath(manga)
         val url = "$baseUrl$mangaPath"
-        val rawDoc = client.get(url, headers).asJsoup()
+        val rawDoc = client.get(url, Fetch.DOCUMENT).asJsoup()
         val document = ensureDecrypted(rawDoc)
         val resolvedId = document.mangaId() ?: mangaPath.trim('/').substringAfterLast('/')
 
@@ -226,7 +233,7 @@ abstract class Bakamh : Madara() {
     private var readerScript: ReaderScript? = null
 
     override suspend fun fetchChapterDocument(chapterUrl: String): Document {
-        val rawDoc = super.fetchChapterDocument(chapterUrl)
+        val rawDoc = client.get(chapterUrl, Fetch.DOCUMENT).asJsoup()
         val document = ensureDecrypted(rawDoc)
 
         if (document.selectFirst(READER_CONFIG_SELECTOR) != null) {
@@ -238,7 +245,7 @@ abstract class Bakamh : Madara() {
             val scriptUrl = document.selectFirst("script#mkjp-reader-window-js")?.absUrl("src")
             if (!scriptUrl.isNullOrEmpty() && readerScript?.url != scriptUrl) {
                 runCatching {
-                    readerScript = ReaderScript(scriptUrl, client.get(scriptUrl).body.string())
+                    readerScript = ReaderScript(scriptUrl, client.get(scriptUrl, Fetch.SCRIPT).body.string())
                 }
             }
         }
@@ -248,7 +255,7 @@ abstract class Bakamh : Madara() {
     private suspend fun sendReaderBeacon(chapterUrl: String) {
         val headers = headersBuilder().set("Referer", chapterUrl).build()
         val body = FormBody.Builder().add("action", "mkjp_rv").build()
-        client.post("$baseUrl/wp-admin/admin-ajax.php", headers, body, ensureSuccess = false).close()
+        client.post("$baseUrl/wp-admin/admin-ajax.php", headers, Fetch.XHR, body, ensureSuccess = false).close()
     }
 
     override fun parsePages(document: Document): List<Page> {
@@ -306,45 +313,49 @@ abstract class Bakamh : Madara() {
 
     /**
      * 静默 WebView 穿透拦截器：
-     * 当 OkHttp 因 TLS 指纹被 Cloudflare 拦截 (403/503) 时，自动调用系统原生 WebView 内核拉取 HTML
+     * 不仅处理 403/503 状态码，还会直接捕获底层 CloudflareInterceptor 抛出的 IOException (CloudflareBypassException)
      */
     private class WebViewFallbackInterceptor : Interceptor {
         override fun intercept(chain: Interceptor.Chain): Response {
-            val originalRequest = chain.request()
+            val request = chain.request()
 
-            // 自动同步系统 WebView CookieManager 中的登录态与 cf_clearance
-            val cookie = runCatching {
-                CookieManager.getInstance().getCookie(originalRequest.url.toString())
-            }.getOrNull()
-
-            val request = if (!cookie.isNullOrEmpty()) {
-                originalRequest.newBuilder().header("Cookie", cookie).build()
-            } else {
-                originalRequest
-            }
-
-            val response = chain.proceed(request)
-
-            // 仅当 GET 请求遇到 Cloudflare 403 / 503 拦截时，启动后台静默 WebView 穿透
-            if (request.method == "GET" && (response.code == 403 || response.code == 503)) {
-                val urlString = request.url.toString()
-                if (!urlString.endsWith(".webp") && !urlString.endsWith(".jpg") && !urlString.endsWith(".png")) {
+            val response = try {
+                chain.proceed(request)
+            } catch (e: IOException) {
+                // 捕获底层 CloudflareInterceptor 抛出的 "无法绕过 Cloudflare" 异常，改由原生 WebView 静默提取
+                if (request.method == "GET" && isHtmlRequest(request)) {
                     val html = fetchHtmlViaWebView(request)
                     if (!html.isNullOrEmpty()) {
-                        response.close()
-                        return Response.Builder()
-                            .request(request)
-                            .protocol(Protocol.HTTP_1_1)
-                            .code(200)
-                            .message("OK")
-                            .body(html.toResponseBody("text/html; charset=utf-8".toMediaType()))
-                            .build()
+                        return buildHtmlResponse(request, html)
                     }
+                }
+                throw e
+            }
+
+            if (request.method == "GET" && (response.code == 403 || response.code == 503) && isHtmlRequest(request)) {
+                val html = fetchHtmlViaWebView(request)
+                if (!html.isNullOrEmpty()) {
+                    response.close()
+                    return buildHtmlResponse(request, html)
                 }
             }
 
             return response
         }
+
+        private fun isHtmlRequest(request: Request): Boolean {
+            val path = request.url.encodedPath.lowercase(Locale.ROOT)
+            return !path.endsWith(".webp") && !path.endsWith(".jpg") && !path.endsWith(".jpeg") &&
+                !path.endsWith(".png") && !path.endsWith(".gif") && !path.endsWith(".js") && !path.endsWith(".css")
+        }
+
+        private fun buildHtmlResponse(request: Request, html: String): Response = Response.Builder()
+            .request(request)
+            .protocol(Protocol.HTTP_1_1)
+            .code(200)
+            .message("OK")
+            .body(html.toResponseBody("text/html; charset=utf-8".toMediaType()))
+            .build()
 
         @SuppressLint("SetJavaScriptEnabled")
         private fun fetchHtmlViaWebView(request: Request): String? {
@@ -370,8 +381,13 @@ abstract class Bakamh : Madara() {
                 webView.settings.apply {
                     javaScriptEnabled = true
                     domStorageEnabled = true
-                    blockNetworkImage = true // 不加载图片，仅极速拉取网页 HTML
+                    blockNetworkImage = true
                     request.header("User-Agent")?.let { userAgentString = it }
+                }
+
+                runCatching {
+                    CookieManager.getInstance().setAcceptCookie(true)
+                    CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
                 }
 
                 fun cleanup() {
@@ -396,7 +412,6 @@ abstract class Bakamh : Madara() {
                                 }
                             }.getOrNull()
 
-                            // 检测到真实网站特征或宝塔加密壳时，立即完成提取
                             val isRealPage = !html.isNullOrEmpty() && (
                                 html.contains("site-header") ||
                                     html.contains("reading-content") ||
