@@ -6,6 +6,7 @@ import eu.kanade.tachiyomi.source.model.MangasPage
 import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.model.SManga
+import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
 import keiyoushi.network.get
 import keiyoushi.network.post
@@ -31,11 +32,13 @@ import javax.crypto.spec.SecretKeySpec
 abstract class Bakamh : Madara() {
     override val chapterDateFormat = DateTimeFormatter.ofPattern("yyyy 年 M 月 d 日", Locale.CHINESE)
 
+    // 禁用会导致跳转到 /?p=11623 (404页面未找到) 的 PostId 模式
+    override val supportsPostId get() = false
     override val supportsFilterFetching get() = false
     override val supportsRelatedMangas get() = false
 
     override fun OkHttpClient.Builder.configureClient() = apply {
-        addInterceptor(UserAgentClientHintsInterceptor())
+        // 移除 UserAgentClientHintsInterceptor，防止伪造的 Sec-CH-UA 导致 WebView 过了 Cloudflare 后 Cookie 依然失效
         addInterceptor(BtWafInterceptor())
         rateLimit(2)
     }
@@ -44,16 +47,17 @@ abstract class Bakamh : Madara() {
         add("Accept-Language", "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7")
     }
 
-    override fun getHomeUrl() = "$baseUrl/"
+    override fun getHomeUrl() = "$baseUrl/rankings/"
 
-    override suspend fun getPopularManga(page: Int) = fetchMangaListPage(page, "", "views")
+    // 热门使用不跳盾的“排行页” (/rankings/)，最新使用“新作页” (/new-manhwa/)
+    override suspend fun getPopularManga(page: Int) = fetchDirectoryPage(page, "rankings")
 
-    override suspend fun getLatestUpdates(page: Int) = fetchMangaListPage(page, "", "latest")
+    override suspend fun getLatestUpdates(page: Int) = fetchDirectoryPage(page, "new-manhwa")
 
-    override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList) =
-        fetchMangaListPage(page, query, "")
-
-    private suspend fun fetchMangaListPage(page: Int, query: String, orderBy: String): MangasPage {
+    override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
+        if (query.isBlank()) {
+            return fetchDirectoryPage(page, "rankings")
+        }
         val url = "$baseUrl/".toHttpUrl().newBuilder().apply {
             if (page > 1) {
                 addPathSegment("page")
@@ -62,21 +66,52 @@ abstract class Bakamh : Madara() {
             }
             addQueryParameter("s", query)
             addQueryParameter("post_type", "wp-manga")
-            if (orderBy.isNotEmpty()) {
-                addQueryParameter("m_orderby", orderBy)
+        }.build()
+
+        val rawDoc = client.get(url, headers).asJsoup()
+        return parseMangaListDocument(ensureDecrypted(rawDoc))
+    }
+
+    private suspend fun fetchDirectoryPage(page: Int, directory: String): MangasPage {
+        val url = "$baseUrl/$directory/".toHttpUrl().newBuilder().apply {
+            if (page > 1) {
+                addPathSegment("page")
+                addPathSegment(page.toString())
+                addPathSegment("")
             }
         }.build()
 
         val rawDoc = client.get(url, headers).asJsoup()
-        val doc = ensureDecrypted(rawDoc)
+        return parseMangaListDocument(ensureDecrypted(rawDoc))
+    }
 
-        val items = doc.select("article.mkjp-sr__item, article.mkjp-ml__item, div.page-item-detail, div.c-tabs-item__content")
+    private fun parseMangaListDocument(doc: Document): MangasPage {
+        // 同时兼容排行页 (mkjp-rk__card)、搜索页 (mkjp-sr__item)、新作/分类列表页 (mkjp-ml__item / page-item-detail)
+        val items = doc.select(
+            "div.mkjp-rk__panel article.mkjp-rk__card, " +
+                "article.mkjp-sr__item, " +
+                "article.mkjp-ml__item, " +
+                "div.page-item-detail, " +
+                "div.c-tabs-item__content",
+        )
         val mangas = items.mapNotNull { element ->
-            val titleLink = element.selectFirst("h3.mkjp-sr__title a, h3.mkjp-ml__title a, div.post-title a, h3 a, h5 a")
-                ?: return@mapNotNull null
+            val titleLink = element.selectFirst(
+                "h3.mkjp-rk__name a, " +
+                    "h3.mkjp-sr__title a, " +
+                    "h3.mkjp-ml__title a, " +
+                    "div.post-title a, " +
+                    "h3 a, h5 a",
+            ) ?: return@mapNotNull null
             val href = titleLink.absUrl("href").takeIf { it.isNotEmpty() } ?: return@mapNotNull null
             val mangaPath = href.toHttpUrl().encodedPath
-            val img = element.selectFirst("a.mkjp-sr__cover img, a.mkjp-ml__cover img, div.item-thumb img, div.c-image-hover img, img")
+            val img = element.selectFirst(
+                "a.mkjp-rk__cover img, " +
+                    "a.mkjp-sr__cover img, " +
+                    "a.mkjp-ml__cover img, " +
+                    "div.item-thumb img, " +
+                    "div.c-image-hover img, " +
+                    "img",
+            )
             val thumbUrl = img?.let {
                 it.attr("abs:data-src").ifEmpty {
                     it.attr("abs:data-lazy-src").ifEmpty {
@@ -94,9 +129,49 @@ abstract class Bakamh : Madara() {
             }
         }
 
-        val hasNextPage = doc.selectFirst("a.next, a.nextpostslink, div.nav-previous a, a[rel=next]") != null ||
-            mangas.size >= 12
+        val hasNextPage = doc.selectFirst(
+            "div.mkjp-rk__panel a.nextpostslink, a.nextpostslink, a.next, div.nav-previous a, a[rel=next]",
+        ) != null
         return MangasPage(mangas, hasNextPage)
+    }
+
+    // 统一将纯数字 ID 或旧版 /manga/ 路径修正为新站合法的 /manhwa/ 路径
+    private fun resolveMangaPath(manga: SManga): String {
+        val raw = memoPath(manga)?.takeIf { it.isNotBlank() } ?: manga.url
+        return when {
+            raw.all(Char::isDigit) && raw.isNotEmpty() -> "/manhwa/$raw/"
+            raw.startsWith("/manga/") -> raw.replaceFirst("/manga/", "/manhwa/")
+            raw.startsWith("http") -> raw.toHttpUrl().encodedPath.replaceFirst("/manga/", "/manhwa/")
+            !raw.startsWith("/") -> "/manhwa/${raw.trim('/')}/"
+            else -> raw
+        }.lowercase()
+    }
+
+    override fun getMangaUrl(manga: SManga): String = "$baseUrl${resolveMangaPath(manga)}"
+
+    // 直接请求真实的 /manhwa/xxxx/ 详情页，杜绝父类跳往 /?p=xxxx 导致 404
+    override suspend fun fetchMangaUpdate(
+        manga: SManga,
+        chapters: List<SChapter>,
+        fetchDetails: Boolean,
+        fetchChapters: Boolean,
+    ): SMangaUpdate {
+        val mangaPath = resolveMangaPath(manga)
+        val url = "$baseUrl$mangaPath"
+        val rawDoc = client.get(url, headers).asJsoup()
+        val document = ensureDecrypted(rawDoc)
+        val resolvedId = mangaPath.trim('/').substringAfterLast('/')
+
+        val updatedManga = parseDetails(document, resolvedId, mangaPath).apply {
+            this.url = mangaPath
+            this.memo = mangaMemo(mangaPath, emptyList())
+        }
+        val updatedChapters = if (fetchChapters) {
+            parseChapterList(document, mangaPath)
+        } else {
+            chapters
+        }
+        return SMangaUpdate(updatedManga, updatedChapters)
     }
 
     // 适配新站 miwumh.com 的漫画详情页选择器
@@ -111,7 +186,6 @@ abstract class Bakamh : Madara() {
     override val hiatusStatus = arrayOf("on hold", "hiatus", "休刊")
     override val cancelledStatus = arrayOf("canceled", "cancelled", "停刊")
 
-    // 适配新站带缩略图的章节列表结构，排除书签占位项与无文字的缩略图 a 标签
     override fun chapterListSelector() = "ul.version-chap > li:not(.chapter-bookmark)"
     override val chapterUrlSelector = "span.mkjp-chapter__text a, a:not(.mkjp-chapter__thumb)"
     override val chapterDateSelector = "span.chapter-release-date i"
@@ -135,20 +209,6 @@ abstract class Bakamh : Madara() {
         }
         return super.parseChapterDate(normalized)
     }
-
-    override suspend fun fetchMangaUpdate(
-        manga: SManga,
-        chapters: List<SChapter>,
-        fetchDetails: Boolean,
-        fetchChapters: Boolean,
-    ) = super.fetchMangaUpdate(
-        manga.apply {
-            url = url.lowercase()
-        },
-        chapters,
-        fetchDetails,
-        fetchChapters,
-    )
 
     @Volatile
     private var readerScript: ReaderScript? = null
@@ -236,6 +296,11 @@ abstract class Bakamh : Madara() {
         override fun intercept(chain: Interceptor.Chain): Response {
             val request = chain.request()
             val response = chain.proceed(request)
+
+            // 仅处理 200 OK 的响应，绝不触碰 403/503 的 Cloudflare 验证响应
+            if (response.code != 200) {
+                return response
+            }
 
             val contentType = response.body.contentType()
             val subtype = contentType?.subtype?.lowercase(Locale.ROOT)
